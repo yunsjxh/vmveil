@@ -97,6 +97,8 @@ bash test_antivm.sh
 
 yunsjxh · [github.com/yunsjxh](https://github.com/yunsjxh)
 
+Copyright (C) 2027 yunsjxh
+
 ## 致谢与许可
 
 - [MinHook](https://github.com/TsudaKageyu/minhook)（BSD-2-Clause）—— API hook 框架，见 `third_party/minhook/LICENSE.txt`。
