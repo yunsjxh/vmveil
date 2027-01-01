@@ -89,6 +89,10 @@ bash test_antivm.sh
 
 仅用于授权环境下的软件兼容性研究、反虚拟机检测研究、安全教学和取证分析。把它用在未获授权的软件、绕过许可/授权机制或任何违法用途，作者不承担任何责任。
 
+## 作者
+
+yunsjxh · [github.com/yunsjxh](https://github.com/yunsjxh)
+
 ## 致谢与许可
 
 - [MinHook](https://github.com/TsudaKageyu/minhook)（BSD-2-Clause）—— API hook 框架，见 `third_party/minhook/LICENSE.txt`。
