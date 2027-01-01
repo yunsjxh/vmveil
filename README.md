@@ -6,6 +6,8 @@
 
 > 纯用户态 inline hook 不是安全边界。它对付的是「程序主动查环境」这一类检测，挡不住内核级检测、也挡不住能读自身代码完整性 / 校验 hook 的对抗样本。详见[能力边界](#能力边界)。
 
+![VMware 虚拟机内用 antivm-gui 注入 vmaware.exe，0/84 未检测](docs/vmaware.png)
+
 ## 覆盖的检测面
 
 | 层面 | 手段 |
@@ -71,10 +73,12 @@ bash test_antivm.sh
 
 ## 实测
 
+虚拟机检测项全过：
+
 | 靶子 | 结果 |
 |---|---|
-| Pafish（x64） | 除 6 条「交互式反沙箱」检查（要求真人 3 秒内动鼠标 / 点确认框）外全部通过：CPUID 厂商串、Hypervisor 位、rdtsc 强制 VM-exit 计时、磁盘容量两路、WMI 序列号、SMBIOS、进程/窗口/驱动枚举 |
-| VMAware | 注入后 46 项检查 0 检出（5 次重复一致） |
+| VMAware | 注入后 46 项检查 0 检出、bare metal，5 次重复一致 |
+| Pafish（x64） | VM 检测项全过：CPUID 厂商串 / Hypervisor 位、rdtsc 强制 VM-exit 计时、磁盘容量两路、WMI 序列号、SMBIOS、进程/窗口/驱动枚举。只剩 6 条交互式反沙箱项（要求真人 3 秒内动鼠标 / 点确认框），与虚拟机无关，不伪造 |
 | `test_antivm.sh` | ALL PASS |
 
 ## 能力边界
