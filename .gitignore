@@ -1,0 +1,14 @@
+# build outputs
+/bin/
+/obj/
+*.obj
+*.res
+*.map
+*.exp
+*.pdb
+*.ilk
+
+# test artifacts
+/test_out/
+/test_out_run.log
+*.log
