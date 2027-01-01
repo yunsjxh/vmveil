@@ -1,0 +1,11 @@
+// antivm_gui.rc -- resources for antivm-gui.exe (single-file static build).
+// Resource IDs must match IDR_ANTIVM_* in antivm_gui.cpp.
+// ASCII only on purpose (rc.exe codepage safety).
+// Paths are relative to the repository root (build.sh runs rc.exe from there).
+
+200 RCDATA "bin/antivm-hook.dll"
+201 RCDATA "bin/antivm-inject.exe"
+202 RCDATA "antivm.ini"
+
+// Application manifest (visual styles v6 + dpiAware), id 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID, type 24 = RT_MANIFEST
+1 24 "tools/antivm_gui.manifest"
