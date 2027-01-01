@@ -12,3 +12,6 @@
 /test_out/
 /test_out_run.log
 *.log
+
+# release packaging
+/dist/
