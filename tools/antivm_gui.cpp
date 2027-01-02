@@ -1494,13 +1494,22 @@ void PaintDropZone(HDC hdc)
     SetTextColor(hdc, RGB(96, 104, 118));
     DrawTextW(hdc, sub.c_str(), -1, &rSub,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    {
+        // right-bottom author signature
+        RECT rSign = g_rcDrop;
+        rSign.right -= S(10);
+        rSign.bottom -= S(6);
+        SetTextColor(hdc, RGB(140, 148, 160));
+        DrawTextW(hdc, L"by yunsjxh  \u00b7  github.com/yunsjxh", -1, &rSign,
+            DT_RIGHT | DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX);
+    }
     SelectObject(hdc, oldFont);
     SetBkMode(hdc, oldMode);
 }
 
 void StartupLog()
 {
-    LogGui(L"===== antivm-gui 启动 =====");
+    LogGui(L"===== antivm-gui 启动 =====  by yunsjxh (github.com/yunsjxh)");
     LogGui(L"程序目录: " + g_exeDir);
     LogGui(L"日志文件: " + g_logFilePath);
     LogGui(L"注入器: " + g_injectorPath);
@@ -1837,7 +1846,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmdLine, int nCm
     const int sx = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
     const int sy = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
 
-    HWND hwnd = CreateWindowExW(exStyle, wc.lpszClassName, L"antivm 注入启动器", style,
+    HWND hwnd = CreateWindowExW(exStyle, wc.lpszClassName, L"antivm 注入启动器 \u00b7 by yunsjxh", style,
         sx, sy, w, h, nullptr, nullptr, hInst, nullptr);
     if (!hwnd) {
         MessageBoxW(nullptr, L"创建窗口失败", L"antivm-gui", MB_ICONERROR);
