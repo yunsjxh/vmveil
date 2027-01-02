@@ -33,6 +33,204 @@ typedef HRESULT(STDMETHODCALLTYPE* WmiClassGet_t)(IWbemClassObject*, LPCWSTR, lo
 WmiClassGet_t g_realWmiGet = nullptr;
 bool g_wmiPatched = false;
 
+// ---- WMI 数值属性修正（al-khaser 的 WMI 检查用）----
+// Win32_Processor.NumberOfCores 在 1 核虚机上 < 2 ⇒ 判虚拟机；Win32_LogicalDisk.Size
+// < 80GB 也判虚拟机。GetSystemFirmwareTable 那些走别的 hook，这里只改 WMI 属性。
+void FixWmiProp(LPCWSTR prop, VARIANT* val)
+{
+    if (!prop || !val) {
+        return;
+    }
+    // NumberOfCores / NumberOfLogicalProcessors >= 2
+    if (_wcsicmp(prop, L"NumberOfCores") == 0 || _wcsicmp(prop, L"NumberOfLogicalProcessors") == 0) {
+        LONGLONG v = -1;
+        if (val->vt == VT_I4) v = val->lVal;
+        else if (val->vt == VT_UI4) v = static_cast<LONGLONG>(val->ulVal);
+        else if (val->vt == VT_I2) v = val->iVal;
+        else if (val->vt == VT_UI2) v = val->uiVal;
+        if (v >= 0 && v < 2) {
+            val->vt = VT_I4;
+            val->lVal = 2;
+        }
+        return;
+    }
+    // Size（Win32_LogicalDisk / Win32_DiskDrive 的 uint64 属性是 VT_BSTR 十进制串）< 80GiB ⇒ 补到 512GiB
+    if (_wcsicmp(prop, L"Size") == 0) {
+        constexpr unsigned long long kMinSize = 80ULL * 1024ULL * 1024ULL * 1024ULL;
+        constexpr unsigned long long kBumpTo = 512ULL * 1024ULL * 1024ULL * 1024ULL;
+        if (val->vt == VT_BSTR && val->bstrVal) {
+            const wchar_t* s = val->bstrVal;
+            bool digits = *s != 0;
+            unsigned long long x = 0;
+            for (const wchar_t* p = s; *p; ++p) {
+                if (*p < L'0' || *p > L'9') { digits = false; break; }
+                x = x * 10 + static_cast<unsigned long long>(*p - L'0');
+                if (x > 0xFFFFFFFFFFFFULL) { digits = false; break; }
+            }
+            if (digits && x > 0 && x < kMinSize) {
+                wchar_t buf[32] = {};
+                swprintf_s(buf, L"%llu", kBumpTo);
+                BSTR nb = SysAllocString(buf);
+                if (nb) {
+                    SysFreeString(val->bstrVal);
+                    val->bstrVal = nb;
+                }
+            }
+        }
+    }
+}
+
+// ---- 假 WMI 行对象 / 枚举器（al-khaser 检查 Win32_Fan / Win32_VoltageProbe / CIM_* 等
+//      在虚拟机里返回 0 行就判虚拟机；我们在 ExecQuery 里直接回一个假行）----
+
+struct FakeRow {
+    void** vt;
+    volatile LONG ref;
+};
+struct FakeEnum {
+    void** vt;
+    volatile LONG ref;
+    int served;
+};
+
+void* g_fakeRowVt[64];
+void* g_fakeEnumVt[64];
+FakeRow g_fakeRow;
+bool g_fakeVtReady = false;
+
+HRESULT STDMETHODCALLTYPE FakeRow_QI(FakeRow*, REFIID, void** ppv)
+{
+    if (ppv) *ppv = nullptr;
+    return E_NOINTERFACE;
+}
+ULONG STDMETHODCALLTYPE FakeRow_AddRef(FakeRow* self) { return (ULONG)InterlockedIncrement(&self->ref); }
+ULONG STDMETHODCALLTYPE FakeRow_Release(FakeRow* self) { return (ULONG)InterlockedDecrement(&self->ref); }
+HRESULT STDMETHODCALLTYPE FakeRow_Get(FakeRow*, LPCWSTR name, long, VARIANT* val, CIMTYPE* type, long* flavor)
+{
+    if (flavor) *flavor = 0;
+    if (type) *type = CIM_STRING;
+    if (val) {
+        VariantInit(val);
+        if (name && _wcsicmp(name, L"Name") == 0) {
+            val->vt = VT_BSTR;
+            val->bstrVal = SysAllocString(L"Generic");
+        }
+    }
+    return S_OK;
+}
+HRESULT STDMETHODCALLTYPE FakeRow_NotImpl() { return E_NOTIMPL; }
+
+HRESULT STDMETHODCALLTYPE FakeEnum_QI(FakeEnum* self, REFIID, void** ppv)
+{
+    if (!ppv) return E_POINTER;
+    InterlockedIncrement(&self->ref);
+    *ppv = self;
+    return S_OK;
+}
+ULONG STDMETHODCALLTYPE FakeEnum_AddRef(FakeEnum* self) { return (ULONG)InterlockedIncrement(&self->ref); }
+ULONG STDMETHODCALLTYPE FakeEnum_Release(FakeEnum* self)
+{
+    const ULONG r = (ULONG)InterlockedDecrement(&self->ref);
+    if (r == 0) {
+        HeapFree(GetProcessHeap(), 0, self);
+    }
+    return r;
+}
+HRESULT STDMETHODCALLTYPE FakeEnum_Next(FakeEnum* self, long, ULONG uCount, IWbemClassObject** apObjects, ULONG* puReturned)
+{
+    if (puReturned) *puReturned = 0;
+    if (!self->served && uCount >= 1 && apObjects) {
+        self->served = 1;
+        FakeRow_AddRef(&g_fakeRow);
+        apObjects[0] = reinterpret_cast<IWbemClassObject*>(&g_fakeRow);
+        if (puReturned) *puReturned = 1;
+        return S_OK;
+    }
+    return WBEM_S_FALSE;
+}
+HRESULT STDMETHODCALLTYPE FakeEnum_Reset(FakeEnum* self) { self->served = 0; return S_OK; }
+HRESULT STDMETHODCALLTYPE FakeEnum_NotImpl() { return E_NOTIMPL; }
+
+void InitFakeVt()
+{
+    if (g_fakeVtReady) {
+        return;
+    }
+    for (int i = 0; i < 64; ++i) {
+        g_fakeRowVt[i] = reinterpret_cast<void*>(&FakeRow_NotImpl);
+        g_fakeEnumVt[i] = reinterpret_cast<void*>(&FakeEnum_NotImpl);
+    }
+    g_fakeRowVt[0] = reinterpret_cast<void*>(&FakeRow_QI);
+    g_fakeRowVt[1] = reinterpret_cast<void*>(&FakeRow_AddRef);
+    g_fakeRowVt[2] = reinterpret_cast<void*>(&FakeRow_Release);
+    g_fakeRowVt[4] = reinterpret_cast<void*>(&FakeRow_Get);
+    g_fakeRow.vt = g_fakeRowVt;
+    g_fakeEnumVt[0] = reinterpret_cast<void*>(&FakeEnum_QI);
+    g_fakeEnumVt[1] = reinterpret_cast<void*>(&FakeEnum_AddRef);
+    g_fakeEnumVt[2] = reinterpret_cast<void*>(&FakeEnum_Release);
+    g_fakeEnumVt[3] = reinterpret_cast<void*>(&FakeEnum_Reset);
+    g_fakeEnumVt[4] = reinterpret_cast<void*>(&FakeEnum_Next);
+    g_fakeVtReady = true;
+}
+
+FakeEnum* MakeFakeEnum()
+{
+    InitFakeVt();
+    auto* e = static_cast<FakeEnum*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(FakeEnum)));
+    if (!e) {
+        return nullptr;
+    }
+    e->vt = g_fakeEnumVt;
+    e->ref = 1;
+    e->served = 0;
+    return e;
+}
+
+bool IsFakeWmiClassQuery(const wchar_t* query)
+{
+    if (!query || !*query) {
+        return false;
+    }
+    std::wstring low = LowerW(query);
+    static const wchar_t* const kClasses[] = {
+        L"win32_fan",
+        L"win32_voltageprobe",
+        L"win32_perfformatteddata_counters_thermalzoneinformation",
+        L"msacpi_thermalzonetemperature",
+        L"cim_sensor",
+        L"cim_numericsensor",
+        L"cim_temperaturesensor",
+        L"cim_voltagesensor",
+    };
+    for (const wchar_t* c : kClasses) {
+        if (low.find(c) != std::wstring::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef HRESULT(STDMETHODCALLTYPE* WmiExecQuery_t)(IWbemServices*, BSTR, BSTR, long, IWbemContext*, IEnumWbemClassObject**);
+WmiExecQuery_t g_realWmiExecQuery = nullptr;
+
+HRESULT STDMETHODCALLTYPE WmiExecQuery_Hook(IWbemServices* self, BSTR lang, BSTR query, long flags,
+    IWbemContext* ctx, IEnumWbemClassObject** ppEnum)
+{
+    const HRESULT hr = g_realWmiExecQuery(self, lang, query, flags, ctx, ppEnum);
+    if (g_cfg.wmiSpoof && query && ppEnum && IsFakeWmiClassQuery(query)) {
+        if (SUCCEEDED(hr) && *ppEnum) {
+            (*ppEnum)->Release();
+            *ppEnum = nullptr;
+        }
+        FakeEnum* fe = MakeFakeEnum();
+        if (fe) {
+            *ppEnum = reinterpret_cast<IEnumWbemClassObject*>(fe);
+            return S_OK;
+        }
+    }
+    return hr;
+}
+
 // 把字符串里所有 vmware/vbox/... 关键字替换成 repl（大小写不敏感，简单循环）
 std::wstring ReplaceVmWords(const std::wstring& src)
 {
@@ -151,6 +349,7 @@ HRESULT STDMETHODCALLTYPE WmiClassGet_Hook(IWbemClassObject* self, LPCWSTR name,
             if (val->vt == VT_BSTR) {
                 SanitizeWmiBstr(name, &val->bstrVal);
             }
+            FixWmiProp(name, val);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
@@ -222,6 +421,29 @@ void StartWmiSpoof()
                         origGet, vt, pinned);
                 }
                 row->Release();
+            }
+        }
+        // IWbemServices::ExecQuery（vtable 槽 20，fastprox.dll 共享表）：
+        // 拦 Win32_Fan / Win32_VoltageProbe / CIM_* 这些在虚拟机里返 0 行的查询，回假行。
+        if (svc) {
+            void** svt = *reinterpret_cast<void***>(svc);
+            if (svt && svt[20]) {
+                g_realWmiExecQuery = reinterpret_cast<WmiExecQuery_t>(svt[20]);
+                HMODULE svcMod = nullptr;
+                GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCWSTR>(svt[0]), &svcMod);
+                wchar_t modPath[MAX_PATH] = L"?";
+                if (svcMod) {
+                    GetModuleFileNameW(svcMod, modPath, _countof(modPath));
+                }
+                DWORD old = 0;
+                if (VirtualProtect(&svt[20], sizeof(void*), PAGE_READWRITE, &old)) {
+                    svt[20] = reinterpret_cast<void*>(&WmiExecQuery_Hook);
+                    DWORD tmp = 0;
+                    VirtualProtect(&svt[20], sizeof(void*), old, &tmp);
+                    LogLine(L"[wmi] IWbemServices::ExecQuery hooked orig=%p vt=%p mod=%s",
+                        reinterpret_cast<void*>(g_realWmiExecQuery), svt, modPath);
+                }
             }
         }
     }

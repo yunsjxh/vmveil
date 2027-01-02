@@ -183,7 +183,7 @@ expect "$OUTDIR/injected.txt" "RESULT sys_mem_mb = 32768"                   "注
 expect_re "$OUTDIR/injected.txt" "RESULT sys_mem_mb_legacy = 4095$"         "注入: 老 API GlobalMemoryStatus 也被覆盖（4GB 截顶 = 4095MB）"
 expect_re "$OUTDIR/injected.txt" "RESULT av_cpuid_vendor_hit = ${EXP_VENDOR_HIT}$" "注入: 通用 CPUID hypervisor 厂商命中被清掉（宿主上透传=1）"
 expect_re "$OUTDIR/injected.txt" "RESULT av_virt_firmware = 0$"             "注入: PF_VIRT_FIRMWARE_ENABLED 被钉成 0"
-expect_re "$OUTDIR/injected.txt" "RESULT av_dbg_thread_hidden = 0$"         "注入: ThreadHideFromDebugger 查询被钉成 FALSE"
+expect_re "$OUTDIR/injected.txt" "RESULT av_dbg_thread_hidden = 1$"         "注入: ThreadHideFromDebugger 查询透传（不再钉 FALSE）"
 expect_re "$OUTDIR/injected.txt" "RESULT av_acpi_oem_hits = 0$"             "注入: ACPI 表头仍无 VM 串"
 expect_re "$OUTDIR/injected.txt" "RESULT av_display_vm_hits = 0$"           "注入: 显示适配器仍无 VM 特征"
 expect "$OUTDIR/injected.txt" "RESULT sys_screen = 1920x1080"               "注入: 分辨率被覆盖为 1920x1080"

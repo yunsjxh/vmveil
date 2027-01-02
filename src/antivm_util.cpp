@@ -295,6 +295,9 @@ void BuildReplacements(const Config& cfg)
         { "vmware",                  "ASUS" },                  // 6
         { "vbox__",                  "ASUS" },                  // 6
         { "bochs",                   "ASUS" },                  // 5
+        { "bxpc",                    "ASUS" },                  // 4（QEMU ACPI OEM Table ID）
+        { "fwcf",                    "ASUS" },                  // 4（QEMU fw_cfg）
+        { "waet",                    "ASUS" },                  // 4（Windows ACPI emulated devices 表）
         { "bhyve",                   "ASUS" },                  // 5
         { "qemu",                    "ASUS" },                  // 4
         { "vbox",                    "ASUS" },                  // 4
@@ -668,6 +671,119 @@ void LoadConfig(const std::wstring& path, Config& cfg)
     }
 
     cfg.forceMacValid = ParseMac(cfg.forceMac, cfg.forceMacBytes);
+}
+
+// ============================================================================
+//  自身模块隐身（al-khaser 的 DLL Injection Detection：枚举模块看到
+//  注入的 antivm-hook.dll 就报 Injected library）
+// ============================================================================
+static const wchar_t kSelfFakePath[] = L"C:\\Windows\\System32\\sfc_os.dll";
+static const wchar_t kSelfFakeBase[] = L"sfc_os.dll";
+
+const wchar_t* SelfFakePathW()
+{
+    return kSelfFakePath;
+}
+
+const wchar_t* SelfFakeBaseNameW()
+{
+    return kSelfFakeBase;
+}
+
+const wchar_t* SelfFakeNtPathW()
+{
+    static wchar_t buf[MAX_PATH * 2] = {};
+    static bool inited = false;
+    if (!inited) {
+        wchar_t dev[MAX_PATH] = {};
+        if (QueryDosDeviceW(L"C:", dev, _countof(dev))) {
+            swprintf_s(buf, L"%s\\Windows\\System32\\sfc_os.dll", dev);
+            inited = true;
+        }
+    }
+    return inited ? buf : kSelfFakePath;
+}
+
+bool IsAddressInSelfModule(const void* addr)
+{
+    if (!g_hSelf || !addr) {
+        return false;
+    }
+    const BYTE* base = reinterpret_cast<const BYTE*>(g_hSelf);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return false;
+    }
+    const BYTE* p = static_cast<const BYTE*>(addr);
+    return p >= base && p < base + nt->OptionalHeader.SizeOfImage;
+}
+
+struct SelfUString {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+};
+
+struct SelfLdrEntry {
+    LIST_ENTRY InLoadOrderLinks;
+    LIST_ENTRY InMemoryOrderLinks;
+    LIST_ENTRY InInitializationOrderLinks;
+    PVOID DllBase;
+    PVOID EntryPoint;
+    ULONG SizeOfImage;
+    SelfUString FullDllName;
+    SelfUString BaseDllName;
+};
+
+struct SelfPebLdr {
+    ULONG Length;
+    BOOLEAN Initialized;
+    PVOID SsHandle;
+    LIST_ENTRY InLoadOrderModuleList;
+    LIST_ENTRY InMemoryOrderModuleList;
+    LIST_ENTRY InInitializationOrderModuleList;
+};
+
+// 把 PEB LDR 里自己的条目路径改成 System32 下一个普通 DLL 的名字：
+// 直接读 PEB 链表的检测（al-khaser LDR_Direct / LdrEnumerateLoadedModules / ToolHelp）
+// 会看到这个假路径；GetModuleFileName(Ex) 也走这条链，一并变假。
+void HideSelfModuleLdr()
+{
+#ifdef _WIN64
+    if (!g_hSelf) {
+        return;
+    }
+    const BYTE* peb = reinterpret_cast<const BYTE*>(__readgsqword(0x60));
+    if (!peb) {
+        return;
+    }
+    auto* ldr = *reinterpret_cast<SelfPebLdr**>(const_cast<BYTE*>(peb + 0x18));
+    if (!ldr) {
+        return;
+    }
+    LIST_ENTRY* head = &ldr->InMemoryOrderModuleList;
+    for (LIST_ENTRY* p = head->Flink; p && p != head; p = p->Flink) {
+        auto* e = CONTAINING_RECORD(p, SelfLdrEntry, InMemoryOrderLinks);
+        if (e->DllBase != reinterpret_cast<PVOID>(g_hSelf)) {
+            continue;
+        }
+        SelfUString full = {};
+        full.Buffer = const_cast<PWSTR>(kSelfFakePath);
+        full.Length = static_cast<USHORT>(wcslen(kSelfFakePath) * sizeof(wchar_t));
+        full.MaximumLength = static_cast<USHORT>(full.Length + sizeof(wchar_t));
+        e->FullDllName = full;
+        SelfUString baseName = {};
+        baseName.Buffer = const_cast<PWSTR>(kSelfFakeBase);
+        baseName.Length = static_cast<USHORT>(wcslen(kSelfFakeBase) * sizeof(wchar_t));
+        baseName.MaximumLength = static_cast<USHORT>(baseName.Length + sizeof(wchar_t));
+        e->BaseDllName = baseName;
+        break;
+    }
+#endif
 }
 
 } // namespace Antivm

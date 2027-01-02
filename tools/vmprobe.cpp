@@ -727,7 +727,8 @@ void CheckGenericAntiVm()
     Result(L"av_acpi_oem0", L"%hs", acpiOem0.empty() ? "<none>" : acpiOem0.c_str());
     Result(L"av_acpi_oem_hits", L"%d", acpiHits);
 
-    // ThreadHideFromDebugger：先把自己的线程藏起来，再查一次（真机=1；anti_debug 应报 0）
+    // ThreadHideFromDebugger：先把自己的线程藏起来，再查一次（真机=1；注入后也应透传为 1，
+    // 否则 al-khaser 的 NtSetInformationThread 检测会因「Set 完查不到」判 BAD）
     int hidden = -1;
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     if (ntdll) {
