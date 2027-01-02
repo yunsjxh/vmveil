@@ -46,6 +46,12 @@ typedef BOOL(WINAPI* Process32First_t)(HANDLE, LPPROCESSENTRY32);
 typedef BOOL(WINAPI* Process32Next_t)(HANDLE, LPPROCESSENTRY32);
 typedef BOOL(WINAPI* Module32FirstW_t)(HANDLE, LPMODULEENTRY32W);
 typedef BOOL(WINAPI* Module32NextW_t)(HANDLE, LPMODULEENTRY32W);
+typedef DWORD(WINAPI* GetModuleFileNameW_t)(HMODULE, LPWSTR, DWORD);
+typedef DWORD(WINAPI* GetModuleFileNameA_t)(HMODULE, LPSTR, DWORD);
+typedef DWORD(WINAPI* GetModuleFileNameExW_t)(HANDLE, HMODULE, LPWSTR, DWORD);
+typedef DWORD(WINAPI* GetModuleFileNameExA_t)(HANDLE, HMODULE, LPSTR, DWORD);
+typedef DWORD(WINAPI* GetMappedFileNameW_t)(HANDLE, LPVOID, LPWSTR, DWORD);
+typedef DWORD(WINAPI* GetMappedFileNameA_t)(HANDLE, LPVOID, LPSTR, DWORD);
 typedef BOOL(WINAPI* EnumServicesStatusExW_t)(SC_HANDLE, SC_ENUM_TYPE, DWORD, DWORD, LPBYTE, DWORD,
     LPDWORD, LPDWORD, LPDWORD, LPCWSTR);
 typedef DWORD(WINAPI* GetDeviceDriverBaseNameW_t)(LPVOID, LPWSTR, DWORD);
@@ -71,6 +77,12 @@ Process32First_t pProcess32First = nullptr;
 Process32Next_t pProcess32Next = nullptr;
 Module32FirstW_t pModule32FirstW = nullptr;
 Module32NextW_t pModule32NextW = nullptr;
+GetModuleFileNameW_t pGetModuleFileNameW = nullptr;
+GetModuleFileNameA_t pGetModuleFileNameA = nullptr;
+GetModuleFileNameExW_t pGetModuleFileNameExW = nullptr;
+GetModuleFileNameExA_t pGetModuleFileNameExA = nullptr;
+GetMappedFileNameW_t pGetMappedFileNameW = nullptr;
+GetMappedFileNameA_t pGetMappedFileNameA = nullptr;
 EnumServicesStatusExW_t pEnumServicesStatusExW = nullptr;
 GetDeviceDriverBaseNameW_t pGetDeviceDriverBaseNameW = nullptr;
 GetDeviceDriverBaseNameA_t pGetDeviceDriverBaseNameA = nullptr;
@@ -451,14 +463,21 @@ BOOL WINAPI Process32Next_Hook(HANDLE hSnapshot, LPPROCESSENTRY32 lppe)
     return ok;
 }
 
+void RewriteSelfModuleEntry(LPMODULEENTRY32W lpme);
+
 BOOL WINAPI Module32FirstW_Hook(HANDLE hSnapshot, LPMODULEENTRY32W lpme)
 {
     BOOL ok = pModule32FirstW(hSnapshot, lpme);
-    if (!g_cfg.processHide) {
+    if (!ok) {
         return ok;
     }
-    while (ok && IsVmModuleNameW(lpme->szModule)) {
-        ok = pModule32NextW(hSnapshot, lpme);
+    if (g_cfg.processHide) {
+        while (ok && IsVmModuleNameW(lpme->szModule)) {
+            ok = pModule32NextW(hSnapshot, lpme);
+        }
+    }
+    if (ok) {
+        RewriteSelfModuleEntry(lpme);
     }
     return ok;
 }
@@ -466,11 +485,211 @@ BOOL WINAPI Module32FirstW_Hook(HANDLE hSnapshot, LPMODULEENTRY32W lpme)
 BOOL WINAPI Module32NextW_Hook(HANDLE hSnapshot, LPMODULEENTRY32W lpme)
 {
     BOOL ok = pModule32NextW(hSnapshot, lpme);
-    if (!g_cfg.processHide) {
+    if (!ok) {
         return ok;
     }
-    while (ok && IsVmModuleNameW(lpme->szModule)) {
-        ok = pModule32NextW(hSnapshot, lpme);
+    if (g_cfg.processHide) {
+        while (ok && IsVmModuleNameW(lpme->szModule)) {
+            ok = pModule32NextW(hSnapshot, lpme);
+        }
+    }
+    if (ok) {
+        RewriteSelfModuleEntry(lpme);
+    }
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// 自身模块隐身（注入 DLL 在 System32 白名单里看起来像系统自带 DLL）
+//   · GetModuleFileName(W/A) / GetModuleFileNameEx(W/A)：hMod == g_hSelf 返回假路径
+//   · GetMappedFileName(W/A)：地址落在自身模块里返回假 NT 路径
+//   · Module32FirstW/NextW：modBaseAddr == g_hSelf 的条目改写 szModule/szExePath
+//   · EnumProcessModules(Ex)：从 HMODULE 数组里剔除 g_hSelf
+// 真路径只写日志/内部用，对外一律 sfc_os.dll（位于 %SystemRoot%\System32）。
+// ---------------------------------------------------------------------------
+
+bool IsSelfMod(HMODULE h)
+{
+    return g_hSelf && h == g_hSelf;
+}
+
+bool CopySelfFakePathW(LPWSTR buf, DWORD nSize)
+{
+    if (!buf || nSize == 0) {
+        return false;
+    }
+    const size_t len = wcslen(SelfFakePathW());
+    if (len >= nSize) {
+        // 缓冲区不够：按 Win32 语义截断并置 ERROR_INSUFFICIENT_BUFFER
+        wcsncpy_s(buf, nSize, SelfFakePathW(), _TRUNCATE);
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return true;
+    }
+    wcscpy_s(buf, nSize, SelfFakePathW());
+    return true;
+}
+
+bool CopySelfFakeNtPathW(LPWSTR buf, DWORD nSize)
+{
+    if (!buf || nSize == 0) {
+        return false;
+    }
+    const wchar_t* nt = SelfFakeNtPathW();
+    const size_t len = wcslen(nt);
+    if (len >= nSize) {
+        wcsncpy_s(buf, nSize, nt, _TRUNCATE);
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return true;
+    }
+    wcscpy_s(buf, nSize, nt);
+    return true;
+}
+
+void RewriteSelfModuleEntry(LPMODULEENTRY32W lpme)
+{
+    if (!g_cfg.antiDebug || !g_hSelf || !lpme || lpme->modBaseAddr != reinterpret_cast<BYTE*>(g_hSelf)) {
+        return;
+    }
+    wcsncpy_s(lpme->szModule, SelfFakeBaseNameW(), _TRUNCATE);
+    wcsncpy_s(lpme->szExePath, SelfFakePathW(), _TRUNCATE);
+}
+
+DWORD WINAPI GetModuleFileNameW_Hook(HMODULE hModule, LPWSTR lpFilename, DWORD nSize)
+{
+    if (g_cfg.antiDebug && IsSelfMod(hModule)) {
+        CopySelfFakePathW(lpFilename, nSize);
+        return static_cast<DWORD>(wcslen(lpFilename));
+    }
+    return pGetModuleFileNameW(hModule, lpFilename, nSize);
+}
+
+DWORD WINAPI GetModuleFileNameA_Hook(HMODULE hModule, LPSTR lpFilename, DWORD nSize)
+{
+    if (g_cfg.antiDebug && IsSelfMod(hModule)) {
+        if (!lpFilename || nSize == 0) {
+            return 0;
+        }
+        char fake[MAX_PATH * 2] = {};
+        const int wlen = WideCharToMultiByte(CP_ACP, 0, SelfFakePathW(), -1, fake, _countof(fake), nullptr, nullptr);
+        if (wlen > 0) {
+            strncpy_s(lpFilename, nSize, fake, _TRUNCATE);
+            return static_cast<DWORD>(strlen(lpFilename));
+        }
+    }
+    return pGetModuleFileNameA(hModule, lpFilename, nSize);
+}
+
+DWORD WINAPI GetModuleFileNameExW_Hook(HANDLE hProcess, HMODULE hModule, LPWSTR lpFilename, DWORD nSize)
+{
+    if (g_cfg.antiDebug && IsSelfMod(hModule)) {
+        CopySelfFakePathW(lpFilename, nSize);
+        return static_cast<DWORD>(wcslen(lpFilename));
+    }
+    return pGetModuleFileNameExW(hProcess, hModule, lpFilename, nSize);
+}
+
+DWORD WINAPI GetModuleFileNameExA_Hook(HANDLE hProcess, HMODULE hModule, LPSTR lpFilename, DWORD nSize)
+{
+    if (g_cfg.antiDebug && IsSelfMod(hModule)) {
+        if (!lpFilename || nSize == 0) {
+            return 0;
+        }
+        char fake[MAX_PATH * 2] = {};
+        const int wlen = WideCharToMultiByte(CP_ACP, 0, SelfFakePathW(), -1, fake, _countof(fake), nullptr, nullptr);
+        if (wlen > 0) {
+            strncpy_s(lpFilename, nSize, fake, _TRUNCATE);
+            return static_cast<DWORD>(strlen(lpFilename));
+        }
+    }
+    return pGetModuleFileNameExA(hProcess, hModule, lpFilename, nSize);
+}
+
+DWORD WINAPI GetMappedFileNameW_Hook(HANDLE hProcess, LPVOID lpv, LPWSTR lpFilename, DWORD nSize)
+{
+    if (g_cfg.antiDebug && IsAddressInSelfModule(lpv)) {
+        CopySelfFakeNtPathW(lpFilename, nSize);
+        return static_cast<DWORD>(wcslen(lpFilename));
+    }
+    return pGetMappedFileNameW(hProcess, lpv, lpFilename, nSize);
+}
+
+DWORD WINAPI GetMappedFileNameA_Hook(HANDLE hProcess, LPVOID lpv, LPSTR lpFilename, DWORD nSize)
+{
+    if (g_cfg.antiDebug && IsAddressInSelfModule(lpv)) {
+        if (!lpFilename || nSize == 0) {
+            return 0;
+        }
+        char fake[MAX_PATH * 2] = {};
+        const int wlen = WideCharToMultiByte(CP_ACP, 0, SelfFakeNtPathW(), -1, fake, _countof(fake), nullptr, nullptr);
+        if (wlen > 0) {
+            strncpy_s(lpFilename, nSize, fake, _TRUNCATE);
+            return static_cast<DWORD>(strlen(lpFilename));
+        }
+    }
+    return pGetMappedFileNameA(hProcess, lpv, lpFilename, nSize);
+}
+
+// EnumProcessModules / EnumProcessModulesEx：把 g_hSelf 从返回的 HMODULE 数组里原地剔除
+typedef BOOL(WINAPI* EnumProcessModules_t)(HANDLE, HMODULE*, DWORD, LPDWORD);
+typedef BOOL(WINAPI* EnumProcessModulesEx_t)(HANDLE, HMODULE*, DWORD, LPDWORD, DWORD);
+EnumProcessModules_t pEnumProcessModules = nullptr;
+EnumProcessModulesEx_t pEnumProcessModulesEx = nullptr;
+EnumProcessModules_t pK32EnumProcessModules = nullptr;
+EnumProcessModulesEx_t pK32EnumProcessModulesEx = nullptr;
+
+void StripSelfModule(HMODULE* list, DWORD* needed)
+{
+    if (!g_cfg.antiDebug || !list || !needed || *needed < sizeof(HMODULE)) {
+        return;
+    }
+    DWORD count = *needed / sizeof(HMODULE);
+    DWORD out = 0;
+    for (DWORD i = 0; i < count; ++i) {
+        if (IsSelfMod(list[i])) {
+            continue;
+        }
+        if (out != i) {
+            list[out] = list[i];
+        }
+        ++out;
+    }
+    if (out != count) {
+        *needed = out * sizeof(HMODULE);
+    }
+}
+
+BOOL WINAPI EnumProcessModules_Hook(HANDLE hProcess, HMODULE* lphModule, DWORD cb, LPDWORD lpcbNeeded)
+{
+    const BOOL ok = pEnumProcessModules(hProcess, lphModule, cb, lpcbNeeded);
+    if (ok) {
+        StripSelfModule(lphModule, lpcbNeeded);
+    }
+    return ok;
+}
+
+BOOL WINAPI EnumProcessModulesEx_Hook(HANDLE hProcess, HMODULE* lphModule, DWORD cb, LPDWORD lpcbNeeded, DWORD dwFilterFlag)
+{
+    const BOOL ok = pEnumProcessModulesEx(hProcess, lphModule, cb, lpcbNeeded, dwFilterFlag);
+    if (ok) {
+        StripSelfModule(lphModule, lpcbNeeded);
+    }
+    return ok;
+}
+
+BOOL WINAPI K32EnumProcessModules_Hook(HANDLE hProcess, HMODULE* lphModule, DWORD cb, LPDWORD lpcbNeeded)
+{
+    const BOOL ok = pK32EnumProcessModules(hProcess, lphModule, cb, lpcbNeeded);
+    if (ok) {
+        StripSelfModule(lphModule, lpcbNeeded);
+    }
+    return ok;
+}
+
+BOOL WINAPI K32EnumProcessModulesEx_Hook(HANDLE hProcess, HMODULE* lphModule, DWORD cb, LPDWORD lpcbNeeded, DWORD dwFilterFlag)
+{
+    const BOOL ok = pK32EnumProcessModulesEx(hProcess, lphModule, cb, lpcbNeeded, dwFilterFlag);
+    if (ok) {
+        StripSelfModule(lphModule, lpcbNeeded);
     }
     return ok;
 }
@@ -566,6 +785,32 @@ int InstallModuleHooks()
     QueueHook("kernel32.dll", "Process32Next", reinterpret_cast<LPVOID>(Process32Next_Hook), reinterpret_cast<LPVOID*>(&pProcess32Next));
     QueueHook("kernel32.dll", "Module32FirstW", reinterpret_cast<LPVOID>(Module32FirstW_Hook), reinterpret_cast<LPVOID*>(&pModule32FirstW));
     QueueHook("kernel32.dll", "Module32NextW", reinterpret_cast<LPVOID>(Module32NextW_Hook), reinterpret_cast<LPVOID*>(&pModule32NextW));
+
+    // 自身模块隐身：文件名/映射名/模块快照/模块枚举全部改写成 System32\sfc_os.dll
+    QueueHook("kernel32.dll", "GetModuleFileNameW", reinterpret_cast<LPVOID>(GetModuleFileNameW_Hook), reinterpret_cast<LPVOID*>(&pGetModuleFileNameW));
+    QueueHook("kernel32.dll", "GetModuleFileNameA", reinterpret_cast<LPVOID>(GetModuleFileNameA_Hook), reinterpret_cast<LPVOID*>(&pGetModuleFileNameA));
+    if (!QueueHook("kernel32.dll", "K32GetModuleFileNameExW", reinterpret_cast<LPVOID>(GetModuleFileNameExW_Hook), reinterpret_cast<LPVOID*>(&pGetModuleFileNameExW))) {
+        QueueHook("psapi.dll", "GetModuleFileNameExW", reinterpret_cast<LPVOID>(GetModuleFileNameExW_Hook), reinterpret_cast<LPVOID*>(&pGetModuleFileNameExW));
+    }
+    if (!QueueHook("kernel32.dll", "K32GetModuleFileNameExA", reinterpret_cast<LPVOID>(GetModuleFileNameExA_Hook), reinterpret_cast<LPVOID*>(&pGetModuleFileNameExA))) {
+        QueueHook("psapi.dll", "GetModuleFileNameExA", reinterpret_cast<LPVOID>(GetModuleFileNameExA_Hook), reinterpret_cast<LPVOID*>(&pGetModuleFileNameExA));
+    }
+    if (!QueueHook("kernel32.dll", "K32GetMappedFileNameW", reinterpret_cast<LPVOID>(GetMappedFileNameW_Hook), reinterpret_cast<LPVOID*>(&pGetMappedFileNameW))) {
+        QueueHook("psapi.dll", "GetMappedFileNameW", reinterpret_cast<LPVOID>(GetMappedFileNameW_Hook), reinterpret_cast<LPVOID*>(&pGetMappedFileNameW));
+    }
+    if (!QueueHook("kernel32.dll", "K32GetMappedFileNameA", reinterpret_cast<LPVOID>(GetMappedFileNameA_Hook), reinterpret_cast<LPVOID*>(&pGetMappedFileNameA))) {
+        QueueHook("psapi.dll", "GetMappedFileNameA", reinterpret_cast<LPVOID>(GetMappedFileNameA_Hook), reinterpret_cast<LPVOID*>(&pGetMappedFileNameA));
+    }
+    if (!QueueHook("kernel32.dll", "K32EnumProcessModules", reinterpret_cast<LPVOID>(K32EnumProcessModules_Hook), reinterpret_cast<LPVOID*>(&pK32EnumProcessModules))) {
+        QueueHook("psapi.dll", "EnumProcessModules", reinterpret_cast<LPVOID>(K32EnumProcessModules_Hook), reinterpret_cast<LPVOID*>(&pK32EnumProcessModules));
+    } else {
+        pEnumProcessModules = pK32EnumProcessModules;
+    }
+    if (!QueueHook("kernel32.dll", "K32EnumProcessModulesEx", reinterpret_cast<LPVOID>(K32EnumProcessModulesEx_Hook), reinterpret_cast<LPVOID*>(&pK32EnumProcessModulesEx))) {
+        QueueHook("psapi.dll", "EnumProcessModulesEx", reinterpret_cast<LPVOID>(K32EnumProcessModulesEx_Hook), reinterpret_cast<LPVOID*>(&pK32EnumProcessModulesEx));
+    } else {
+        pEnumProcessModulesEx = pK32EnumProcessModulesEx;
+    }
     QueueHook("advapi32.dll", "EnumServicesStatusExW", reinterpret_cast<LPVOID>(EnumServicesStatusExW_Hook), reinterpret_cast<LPVOID*>(&pEnumServicesStatusExW));
 
     // 这两个名字在 Win10 上多半指向同一个实现（psapi 转发到 kernel32!K32...）：

@@ -329,8 +329,64 @@ bool IsVmSubsysVendorA(const char* tail4)
     return false;
 }
 
+void ScrubHardwareIdWordsW(wchar_t* s)
+{
+    // 硬件 ID 里的厂牌字样（SCSI\Disk&Ven_VMware_&Prod_VMware_Virtual_S 之类）等长替换掉，
+    // 不然 al-khaser 的 setupdi_diskdrive 只搜 HARDWAREID 里的 vbox/vmware/qemu/virtual 就报 VM。
+    static const wchar_t* const kWords[][2] = {
+        { L"vmware",     L"asus  " },
+        { L"virtualbox", L"asus      " },
+        { L"virtual",    L"desktop" },
+        { L"innotek",    L"asustek" },
+        { L"bochs",      L"asus " },
+        { L"vbox",       L"asus" },
+        { L"qemu",       L"asus" },
+        { L"xen",        L"asu" },
+    };
+    const size_t len = wcslen(s);
+    for (size_t i = 0; i < len; ++i) {
+        for (const auto& w : kWords) {
+            const size_t wl = wcslen(w[0]);
+            if (i + wl <= len && EqualCiW(s + i, w[0], wl)) {
+                memcpy(s + i, w[1], wl * sizeof(wchar_t));
+                i += wl - 1;
+                break;
+            }
+        }
+    }
+}
+
+void ScrubHardwareIdWordsA(char* s)
+{
+    static const char* const kWords[][2] = {
+        { "vmware",     "asus  " },
+        { "virtualbox", "asus      " },
+        { "virtual",    "desktop" },
+        { "innotek",    "asustek" },
+        { "bochs",      "asus " },
+        { "vbox",       "asus" },
+        { "qemu",       "asus" },
+        { "xen",        "asu" },
+    };
+    const size_t len = strlen(s);
+    for (size_t i = 0; i < len; ++i) {
+        for (const auto& w : kWords) {
+            const size_t wl = strlen(w[0]);
+            if (i + wl <= len && EqualCiA(s + i, w[0], wl)) {
+                memcpy(s + i, w[1], wl);
+                i += wl - 1;
+                break;
+            }
+        }
+    }
+}
+
 void SanitizeHardwareIdW(wchar_t* s)
 {
+    if (!s) {
+        return;
+    }
+    ScrubHardwareIdWordsW(s);
     const wchar_t* ven = HostCpuIsAmd() ? L"VEN_1022" : L"VEN_8086";
     const wchar_t* sub = HostCpuIsAmd() ? L"1022" : L"8086";
     const size_t len = wcslen(s);
@@ -369,6 +425,10 @@ void SanitizeHardwareIdW(wchar_t* s)
 
 void SanitizeHardwareIdA(char* s)
 {
+    if (!s) {
+        return;
+    }
+    ScrubHardwareIdWordsA(s);
     const char* ven = HostCpuIsAmd() ? "VEN_1022" : "VEN_8086";
     const char* sub = HostCpuIsAmd() ? "1022" : "8086";
     const size_t len = strlen(s);
@@ -675,6 +735,32 @@ BOOL WINAPI GetDiskFreeSpaceExA_Hook(LPCSTR lpDirectoryName, PULARGE_INTEGER lpF
     return ok;
 }
 
+typedef BOOL(WINAPI* QueryInformationJobObject_t)(HANDLE, JOBOBJECTINFOCLASS, LPVOID, DWORD, PDWORD);
+typedef BOOL(WINAPI* IsProcessInJob_t)(HANDLE, HANDLE, PBOOL);
+QueryInformationJobObject_t pQueryInformationJobObject = nullptr;
+IsProcessInJob_t pIsProcessInJob = nullptr;
+
+// 沙箱/调试器常把目标进程放进 job；al-khaser 的 ProcessJob 还查 job 里有没有别的进程。
+// 当前进程的 job 列表查询直接拒绝；IsProcessInJob 一律报「不在 job 里」。
+BOOL WINAPI QueryInformationJobObject_Hook(HANDLE hJob, JOBOBJECTINFOCLASS infoClass,
+    LPVOID info, DWORD len, PDWORD retLen)
+{
+    if (g_cfg.antiDebug && hJob == nullptr && infoClass == JobObjectBasicProcessIdList) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    return pQueryInformationJobObject(hJob, infoClass, info, len, retLen);
+}
+
+BOOL WINAPI IsProcessInJob_Hook(HANDLE processHandle, HANDLE jobHandle, PBOOL result)
+{
+    if (g_cfg.antiDebug && result && (processHandle == GetCurrentProcess() || processHandle == nullptr)) {
+        *result = FALSE;
+        return TRUE;
+    }
+    return pIsProcessInJob(processHandle, jobHandle, result);
+}
+
 } // namespace
 
 int InstallSystemHooks()
@@ -698,6 +784,8 @@ int InstallSystemHooks()
     QueueHook("kernel32.dll", "GetDiskFreeSpaceExA", reinterpret_cast<LPVOID>(GetDiskFreeSpaceExA_Hook), reinterpret_cast<LPVOID*>(&pGetDiskFreeSpaceExA));
     QueueHook("kernel32.dll", "Sleep", reinterpret_cast<LPVOID>(Sleep_Hook), reinterpret_cast<LPVOID*>(&pSleep));
     QueueHook("kernel32.dll", "SleepEx", reinterpret_cast<LPVOID>(SleepEx_Hook), reinterpret_cast<LPVOID*>(&pSleepEx));
+    QueueHook("kernel32.dll", "QueryInformationJobObject", reinterpret_cast<LPVOID>(QueryInformationJobObject_Hook), reinterpret_cast<LPVOID*>(&pQueryInformationJobObject));
+    QueueHook("kernel32.dll", "IsProcessInJob", reinterpret_cast<LPVOID>(IsProcessInJob_Hook), reinterpret_cast<LPVOID*>(&pIsProcessInJob));
 
     if (GetModuleHandleW(L"setupapi.dll")) {
         QueueHook("setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", reinterpret_cast<LPVOID>(SetupDiGetDeviceRegistryPropertyW_Hook), reinterpret_cast<LPVOID*>(&pSetupDiGetDeviceRegistryPropertyW));

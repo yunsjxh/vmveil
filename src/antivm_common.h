@@ -102,8 +102,9 @@ struct Config {
 
     // ---- ntdll 层（绕过 Win32 直接调 ntdll / 壳自带检测走这里）----
     bool ntdllHook = true;                 // NtOpenKey / NtCreateFile / NtQuerySystemInformation 等
-    bool antiDebug = true;                 // NtQueryInformationProcess 调试类查询 / ThreadHideFromDebugger /
-                                           // NtSystemDebugControl / SystemKernelDebuggerInformation 反调试
+    bool antiDebug = true;                 // NtQueryInformationProcess 调试类查询 / NtSystemDebugControl /
+                                           // SystemKernelDebuggerInformation / Job 隐藏 / 父进程伪装 /
+                                           // 自身模块隐身（sfc_os.dll）等反反调试 + 反注入检测项
 };
 
 extern Config g_cfg;
@@ -139,6 +140,13 @@ void RewriteWideInPlace(wchar_t* dst, const wchar_t* newStr);
 
 // ---- MinHook 排队（只 Create + QueueEnable，最后统一 MH_EnableHook）----
 bool QueueHook(const char* moduleName, const char* functionName, LPVOID detour, LPVOID* original);
+
+// ---- 自身模块隐身（DLL injection detection）----
+void HideSelfModuleLdr();
+bool IsAddressInSelfModule(const void* addr);
+const wchar_t* SelfFakePathW();
+const wchar_t* SelfFakeBaseNameW();
+const wchar_t* SelfFakeNtPathW();
 
 // ---- 各 hook 模块 ----
 int InstallRegistryHooks();

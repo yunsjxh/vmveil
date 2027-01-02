@@ -130,7 +130,45 @@ DWORD FindPidByName(const std::wstring& name)
     return pid;
 }
 
-ULONG_PTR GetRemoteModuleBase(DWORD pid, const wchar_t* moduleName)
+// 注入后 DLL 会把 PEB LDR 里的模块名改成 System32\sfc_os.dll（自身模块隐身），
+// 所以 --uninstall / --status 不能只按名字找：名字找不到时读目标模块镜像，
+// 确认导出表里同时有 AntivmStart / AntivmPing 这两个特征名就认。
+bool RemoteImageHasAntivmMarker(HANDLE hProcess, ULONG_PTR base)
+{
+    IMAGE_DOS_HEADER dos = {};
+    if (!ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(base), &dos, sizeof(dos), nullptr) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE) {
+        return false;
+    }
+    IMAGE_NT_HEADERS nt = {};
+    if (!ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(base + dos.e_lfanew), &nt, sizeof(nt), nullptr) ||
+        nt.Signature != IMAGE_NT_SIGNATURE) {
+        return false;
+    }
+    const DWORD size = nt.OptionalHeader.SizeOfImage;
+    if (size < 0x1000 || size > (32u << 20)) {
+        return false;
+    }
+    std::vector<BYTE> img(size);
+    if (!ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(base), img.data(), size, nullptr)) {
+        return false;
+    }
+    auto has = [&](const char* needle) {
+        const size_t nlen = strlen(needle) + 1;
+        if (nlen > size) {
+            return false;
+        }
+        for (size_t i = 0; i + nlen <= size; ++i) {
+            if (img[i] == static_cast<BYTE>(needle[0]) && memcmp(&img[i], needle, nlen) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+    return has("AntivmStart") && has("AntivmPing");
+}
+
+ULONG_PTR GetRemoteModuleBase(DWORD pid, const wchar_t* moduleName, HANDLE hProcess = nullptr)
 {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (snap == INVALID_HANDLE_VALUE) {
@@ -139,15 +177,27 @@ ULONG_PTR GetRemoteModuleBase(DWORD pid, const wchar_t* moduleName)
     MODULEENTRY32W me = {};
     me.dwSize = sizeof(me);
     ULONG_PTR base = 0;
+    std::vector<ULONG_PTR> candidates;
     if (Module32FirstW(snap, &me)) {
         do {
             if (_wcsicmp(me.szModule, moduleName) == 0) {
                 base = reinterpret_cast<ULONG_PTR>(me.modBaseAddr);
                 break;
             }
+            if (hProcess && _wcsicmp(moduleName, L"antivm-hook.dll") == 0) {
+                candidates.push_back(reinterpret_cast<ULONG_PTR>(me.modBaseAddr));
+            }
         } while (Module32NextW(snap, &me));
     }
     CloseHandle(snap);
+    if (base == 0 && hProcess) {
+        for (ULONG_PTR cand : candidates) {
+            if (RemoteImageHasAntivmMarker(hProcess, cand)) {
+                base = cand;
+                break;
+            }
+        }
+    }
     return base;
 }
 
@@ -593,7 +643,7 @@ int wmain(int argc, wchar_t** argv)
 
     int rc = 0;
     if (opt.status) {
-        const ULONG_PTR base = GetRemoteModuleBase(pid, L"antivm-hook.dll");
+        const ULONG_PTR base = GetRemoteModuleBase(pid, L"antivm-hook.dll", hProcess);
         if (base) {
             Out(L"pid=%lu: antivm-hook.dll loaded at 0x%llx", pid, static_cast<unsigned long long>(base));
         } else {
@@ -601,7 +651,7 @@ int wmain(int argc, wchar_t** argv)
             rc = 1;
         }
     } else if (opt.uninstall) {
-        const ULONG_PTR base = GetRemoteModuleBase(pid, L"antivm-hook.dll");
+        const ULONG_PTR base = GetRemoteModuleBase(pid, L"antivm-hook.dll", hProcess);
         if (base == 0) {
             Out(L"pid=%lu: antivm-hook.dll not loaded, nothing to uninstall", pid);
             rc = 1;

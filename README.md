@@ -21,9 +21,12 @@
 | 网络 | 虚拟 OUI 换成 Intel OUI，网卡描述去虚拟化 |
 | 系统信息 | 可选覆盖 CPU 核数、内存、分辨率；磁盘容量扩充（`GetDiskFreeSpaceEx` 与 `IOCTL_DISK_GET_LENGTH_INFO` 两路，对付 ≤60GB 判虚拟机） |
 | 设备枚举 | 存储设备描述、SetupAPI 设备名、PCI 厂商号（`VEN_15AD` 等）、显示设备描述消毒 |
-| WMI | 改 `fastprox!IWbemClassObject::Get`（vtable 槽 4），改 `Win32_BIOS` 的 SerialNumber / Manufacturer / Model 等 |
-| ntdll 直调 | `NtOpenKey` / `NtCreateFile` / `NtQueryValueKey` / `NtQuerySystemInformation` / `NtDeviceIoControlFile` 等系统调用层同样隐藏，绕过 Win32 hook 直接调 ntdll 也逃不掉 |
-| 反反调试 | `NtQueryInformationProcess` 调试类查询、`NtSystemDebugControl`、内核调试器状态一律报「未调试」 |
+| WMI | 改 `fastprox!IWbemClassObject::Get`（vtable 槽 4），改 `Win32_BIOS` 的 SerialNumber / Manufacturer / Model 等；修正核数 / 磁盘容量；对 `Win32_Fan` / `Win32_VoltageProbe` / `CIM_*Sensor` / 温度计数器等空类别查询伪造行 |
+| 固件补全 | ACPI 过滤 `WAET`、合成 `WSMT`、补 FACP PM Profile、每张表追加实机常见的 PNP 设备标识串 |
+| 设备枚举 | `SetupDi*` 属性里的 vmware / virtualbox / vbox / qemu 关键字等长清洗 |
+| 自身模块隐身 | 注入的 DLL 在 PEB LDR、`GetModuleFileName(Ex)`、`GetMappedFileName`、`Module32*`、`EnumProcessModules(Ex)` 里显示成 `System32\sfc_os.dll`；直接读 LDR / ToolHelp / 内存回溯都按白名单系统 DLL 放行 |
+| ntdll 直调 | `NtOpenKey` / `NtCreateFile` / `NtQueryValueKey` / `NtQuerySystemInformation` / `NtDeviceIoControlFile` 等系统调用层同样隐藏，绕过 Win32 hook 直接调 ntdll 也逃不掉；`NtQueryDirectoryObject` 同时隐藏 Hyper-V 对象 |
+| 反反调试 / 反注入 | `NtQueryInformationProcess` 调试类查询、`NtSystemDebugControl`、内核调试器状态一律报「未调试」；`NtQueryInformationThread` 透传（保证 Set 后查得到）；父进程伪造成 `explorer.exe`；隐藏 Job 归属；`NtYieldExecution` 报未让出 |
 
 完整的开关和取值说明在 [antivm.ini](antivm.ini) 的注释里。
 
@@ -79,6 +82,7 @@ bash test_antivm.sh
 |---|---|
 | VMAware | 注入后 46 项检查 0 检出、bare metal，5 次重复一致 |
 | Pafish（x64） | VM 检测项全过：CPUID 厂商串 / Hypervisor 位、rdtsc 强制 VM-exit 计时、磁盘容量两路、WMI 序列号、SMBIOS、进程/窗口/驱动枚举。只剩 6 条交互式反沙箱项（要求真人 3 秒内动鼠标 / 点确认框），与虚拟机无关，不伪造 |
+| al-khaser（x64） | 注入后原 24 条 BAD 全部转 GOOD：ThreadHideFromDebugger、父进程 explorer、NtYieldExecution、Job 检测、7 项模块注入检测（EnumProcessModulesEx / ToolHelp32 / LDR ×2 / 内存回溯 ×2）、WMI 核数 / 磁盘 / 风扇 / 电压 / CIM 传感器 ×6、ACPI 表串 / 表列表、SetupDi 磁盘、Hyper-V 全局对象。只剩 3 条与本机权限 / 交互有关的反沙箱项（SeDebugPrivilege、mouse movement、lack of user input） |
 | `test_antivm.sh` | ALL PASS |
 
 ## 能力边界

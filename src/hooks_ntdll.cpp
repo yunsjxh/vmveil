@@ -16,7 +16,7 @@
 //             SystemFirmwareTableInformation(76) 的固件表消毒；
 //             SystemKernelDebuggerInformation(35) 反调试）
 //             NtQueryInformationProcess（反调试：DebugPort/DebugObjectHandle/DebugFlags）
-//             NtQueryInformationThread（ThreadHideFromDebugger 查询一律报未隐藏）
+//             NtQueryInformationThread（ThreadHideFromDebugger 原样透传，保证 Set 后查得到）
 //             NtSystemDebugControl（一律 STATUS_DEBUGGER_INACTIVE）
 //
 // ★ 判据完全复用 hooks_registry.cpp / hooks_file.cpp 的实现（IsVmKeyPathLower /
@@ -92,7 +92,10 @@ typedef NTSTATUS(NTAPI* NtMapViewOfSection_t)(HANDLE, HANDLE, PVOID*, ULONG_PTR,
 typedef NTSTATUS(NTAPI* NtFlushInstructionCache_t)(HANDLE, PVOID, SIZE_T);
 typedef NTSTATUS(NTAPI* NtPowerInformation_t)(ULONG, PVOID, ULONG, PVOID, ULONG);
 typedef NTSTATUS(NTAPI* NtQueryDirectoryObject_t)(HANDLE, PVOID, ULONG, BOOLEAN, BOOLEAN, PULONG, PULONG);
+typedef NTSTATUS(NTAPI* NtYieldExecution_t)(void);
 typedef NTSTATUS(NTAPI* ZwRaiseException_t)(PEXCEPTION_RECORD, PCONTEXT, BOOLEAN);
+
+NtYieldExecution_t pNtYieldExecution = nullptr;
 
 NtOpenKey_t pNtOpenKey = nullptr;
 NtOpenKeyEx_t pNtOpenKeyEx = nullptr;
@@ -844,6 +847,35 @@ NTSTATUS NTAPI NtQuerySystemInformation_Hook(ULONG SystemInformationClass, PVOID
 constexpr ULONG kProcessDebugPort = 7;
 constexpr ULONG kProcessDebugObjectHandle = 30;
 constexpr ULONG kProcessDebugFlags = 31;
+constexpr ULONG kProcessBasicInformation = 0;
+
+struct NtProcessBasicInfo {
+    NTSTATUS ExitStatus;
+    PVOID PebBaseAddress;
+    ULONG_PTR AffinityMask;
+    LONG BasePriority;
+    ULONG_PTR UniqueProcessId;
+    ULONG_PTR InheritedFromUniqueProcessId;
+};
+
+DWORD ExplorerShellPid()
+{
+    static DWORD cached = 0;
+    if (cached == 0) {
+        HWND hwnd = GetShellWindow();
+        if (!hwnd) {
+            hwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+        }
+        if (hwnd) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid) {
+                cached = pid;
+            }
+        }
+    }
+    return cached;
+}
 
 NTSTATUS NTAPI NtQueryInformationProcess_Hook(HANDLE ProcessHandle, ULONG ProcessInformationClass,
     PVOID ProcessInformation, ULONG ProcessInformationLength, PULONG ReturnLength)
@@ -852,6 +884,20 @@ NTSTATUS NTAPI NtQueryInformationProcess_Hook(HANDLE ProcessHandle, ULONG Proces
         return pNtQueryInformationProcess(ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength, ReturnLength);
     }
     HookGuard guard;
+    // 父进程伪装成 explorer.exe（al-khaser ParentProcess 直接读 PEB 的父 PID 再比对
+    // 父进程映像路径；调试器 / 注入器拉起的进程父进程不是 shell）。只改当前进程的。
+    if (g_cfg.antiDebug && ProcessInformationClass == kProcessBasicInformation &&
+        ProcessInformation && ProcessInformationLength >= sizeof(NtProcessBasicInfo) &&
+        ProcessHandle == GetCurrentProcess()) {
+        const NTSTATUS st = pNtQueryInformationProcess(ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength, ReturnLength);
+        if (st >= 0) {
+            const DWORD ppid = ExplorerShellPid();
+            if (ppid) {
+                reinterpret_cast<NtProcessBasicInfo*>(ProcessInformation)->InheritedFromUniqueProcessId = ppid;
+            }
+        }
+        return st;
+    }
     if (g_cfg.antiDebug && ProcessInformation) {
         if (ProcessInformationClass == kProcessDebugPort && ProcessInformationLength >= sizeof(ULONG_PTR)) {
             *reinterpret_cast<ULONG_PTR*>(ProcessInformation) = 0;
@@ -887,21 +933,21 @@ constexpr ULONG kThreadHideFromDebugger = 17;
 NTSTATUS NTAPI NtQueryInformationThread_Hook(HANDLE ThreadHandle, ULONG ThreadInformationClass,
     PVOID ThreadInformation, ULONG ThreadInformationLength, PULONG ReturnLength)
 {
-    if (InHookNow()) {
-        return pNtQueryInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength, ReturnLength);
-    }
-    HookGuard guard;
-    // 常见反调试：先 NtSetInformationThread(ThreadHideFromDebugger) 藏线程，再查一次
-    // 看是否已经被隐藏 —— 查出来 TRUE 就说明有人在藏（可疑）。这里一律报 FALSE。
-    if (g_cfg.antiDebug && ThreadInformationClass == kThreadHideFromDebugger &&
-        ThreadInformation && ThreadInformationLength >= sizeof(BOOLEAN)) {
-        *static_cast<BOOLEAN*>(ThreadInformation) = FALSE;
-        if (ReturnLength) {
-            *ReturnLength = sizeof(BOOLEAN);
-        }
-        return 0;
-    }
+    // ThreadHideFromDebugger 的查询必须照实返回内核状态（且长度/对齐检查也得由内核做）：
+    // 伪装成「永远 FALSE」会被 al-khaser 当成坏 hook 抓出来（它先调
+    // NtSetInformationThread 藏线程，再查该线程应为 TRUE；还给错长度/错对齐的指针看返回码）。
+    // 真正的调用方自己 Set 之后查到 TRUE 是正常 OS 语义，不需要压。
     return pNtQueryInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength, ReturnLength);
+}
+
+NTSTATUS NTAPI NtYieldExecution_Hook()
+{
+    if (g_cfg.antiDebug) {
+        // al-khaser 连续调 32 次，统计「返回值 != STATUS_NO_YIELD_PERFORMED」的次数，
+        // 超过 3 次就判被调试。返回 STATUS_NO_YIELD_PERFORMED(0x40000024) 让它一次都不计。
+        return 0x40000024L;
+    }
+    return pNtYieldExecution();
 }
 
 NTSTATUS NTAPI NtSystemDebugControl_Hook(ULONG ControlCode, PVOID InputBuffer, ULONG InputBufferLength,
@@ -1041,11 +1087,18 @@ bool IsHiddenKernelObjectName(const BYTE* buf, ULONG len, const NtUnicodeString*
     const size_t n = name->Length / sizeof(wchar_t);
     static const wchar_t* const kHidden[] = {
         L"VmGenerationCounter", L"VmGid", L"VmHostEntropy", L"VmBus",
+        // Hyper-V 相关（al-khaser 查 \GLOBAL?? 和 \Driver 里的这些名字）
+        L"VDRVROOT", L"VMBusHID", L"vmbus", L"vmgid", L"IndirectKmd",
+        L"HyperVideo", L"hyperkbd",
     };
     for (const wchar_t* h : kHidden) {
         if (n == wcslen(h) && _wcsnicmp(name->Buffer, h, n) == 0) {
             return true;
         }
+    }
+    // VMBUS#... 这类带实例后缀的全局符号链接
+    if (n >= 6 && _wcsnicmp(name->Buffer, L"VMBUS#", 6) == 0) {
+        return true;
     }
     return false;
 }
@@ -1133,6 +1186,7 @@ int InstallNtdllHooks()
         if (g_cfg.antiDebug) {
             QueueHook("ntdll.dll", "NtQueryInformationProcess", reinterpret_cast<LPVOID>(NtQueryInformationProcess_Hook), reinterpret_cast<LPVOID*>(&pNtQueryInformationProcess));
             QueueHook("ntdll.dll", "NtQueryInformationThread", reinterpret_cast<LPVOID>(NtQueryInformationThread_Hook), reinterpret_cast<LPVOID*>(&pNtQueryInformationThread));
+            QueueHook("ntdll.dll", "NtYieldExecution", reinterpret_cast<LPVOID>(NtYieldExecution_Hook), reinterpret_cast<LPVOID*>(&pNtYieldExecution));
             QueueHook("ntdll.dll", "NtSystemDebugControl", reinterpret_cast<LPVOID>(NtSystemDebugControl_Hook), reinterpret_cast<LPVOID*>(&pNtSystemDebugControl));
         }
     }

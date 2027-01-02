@@ -99,6 +99,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI AntivmStart(DWORD reserved)
     LogLine(L"[antivm] ready: minhook=%d cpuid_sites=%d", g_hookCount, g_cpuidSites);
     StartWmiSpoof();
     CpuidWarmTrampolines(); // 初始就把 leaf 0 装进热缓存、把跳板/site 行摸热
+    HideSelfModuleLdr();    // 把 PEB LDR 里自己的路径改成 System32\sfc_os.dll
+    LogLine(L"[antivm] self module hidden as %s", SelfFakePathW());
     return static_cast<DWORD>(g_hookCount + g_cpuidSites);
 }
 
