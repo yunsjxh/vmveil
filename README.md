@@ -12,7 +12,7 @@
 
 | 层面 | 手段 |
 |---|---|
-| CPUID | `int3` + VEH 截 CPUID（含运行时生成代码页），清 hypervisor 位、伪造/清空 hypervisor 厂商串、改 CPU 品牌串；热点站点热升级成 JMP 跳板走快路径 |
+| CPUID | `int3` + VEH 截 CPUID（含运行时生成代码页），清 hypervisor 位、伪造/清空 hypervisor 厂商串、改 CPU 品牌串；热点站点热升级成 JMP 跳板走快路径。对 VMProtect 壳：按 handler 模板识别 `.vmp*` 段里虚拟化代码的 CPUID 指令，解压期不碰、段恢复保护后同步补点，壳内站点不改核数位以保持 CPU 指纹一致 |
 | 持续拦截 | `NtProtectVirtualMemory` / `NtAllocateVirtualMemory` 挂通知，内存一变可执行就扫新代码页补 CPUID，并对壳的加密段做延迟补丁（躲过 loader CRC） |
 | 注册表 | 隐藏 VMware / VBox / QEMU / Xen / VirtIO 相关键；改写 BIOS、SystemInformation、Disk\Enum、ProcessorNameString 等暴露值 |
 | 文件 / 设备 | 隐藏 `\\.\VBox*`、`\\.\vmci`、`\\.\vmware*` 等设备对象与驱动文件、安装目录 |
@@ -83,13 +83,14 @@ bash test_antivm.sh
 | VMAware | 注入后 46 项检查 0 检出、bare metal，5 次重复一致 |
 | Pafish（x64） | VM 检测项全过：CPUID 厂商串 / Hypervisor 位、rdtsc 强制 VM-exit 计时、磁盘容量两路、WMI 序列号、SMBIOS、进程/窗口/驱动枚举。只剩 6 条交互式反沙箱项（要求真人 3 秒内动鼠标 / 点确认框），与虚拟机无关，不伪造 |
 | al-khaser（x64） | 注入后原 24 条 BAD 全部转 GOOD：ThreadHideFromDebugger、父进程 explorer、NtYieldExecution、Job 检测、7 项模块注入检测（EnumProcessModulesEx / ToolHelp32 / LDR ×2 / 内存回溯 ×2）、WMI 核数 / 磁盘 / 风扇 / 电压 / CIM 传感器 ×6、ACPI 表串 / 表列表、SetupDi 磁盘、Hyper-V 全局对象。只剩 3 条与本机权限 / 交互有关的反沙箱项（SeDebugPrivilege、mouse movement、lack of user input） |
+| VMProtect 3.5.0 加壳样本（Pack + CheckVirtualMachine） | 裸机在 VMware 弹 “Sorry, this application cannot run under a Virtual Machine.”；注入后不再弹窗，`VMProtectIsVirtualMachinePresent()`=0、壳内 CPUID 检查全过（仅 Pack / Pack+CheckVM / Pack+CheckDebugger+CheckVM 三种配置均 PASS） |
 | `test_antivm.sh` | ALL PASS |
 
 ## 能力边界
 
 - **纯用户态**。内核驱动、Hypervisor 层面的检查（真实 CPUID 时序、指令行为、MSR、内核结构）改不了；有内核权限的检测方仍能看到虚拟机。
 - **不改外部进程**。任务管理器里的进程名、磁盘上的驱动文件名、注册表原始数据本身不动，只对注入进程隐藏。
-- **挡不住代码自校验**。inline hook 会改目标进程里的函数头字节，带完整自身完整性校验的样本可能发现。CPU 热路径站点在内存里改，对自读磁盘对比的壳（如 VMProtect 内存校验）没有对抗。
+- **挡不住代码自校验**。inline hook 会改目标进程里的函数头字节，带完整自身完整性校验的样本可能发现。CPU 热路径站点在内存里改，对自读磁盘对比的壳（如 VMProtect 内存校验）没有对抗。VMProtect 的 VM 检测可绕过，但注入后 `VMProtectIsValidImageCRC()` 会返回 false（映像被补丁改过）；壳若启用 Loader CRC / Memory Protection 仍可能报 `File corrupted!`。
 - **交互式反沙箱不伪造**。要求真人操作的检测项（鼠标轨迹、弹窗点击）属于行为判定，伪造没意义。
 - 只支持 x64。
 

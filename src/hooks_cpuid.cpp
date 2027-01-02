@@ -69,11 +69,29 @@ struct Site {
                  // 2 = 热点 CPUID 热升级后的 5 字节 JMP 跳板（见「快路径」一节）
     BYTE orig2;  // kind==1 时保存第 3 字节（0xC1=VMCALL，0xD9=VMMCALL）
     volatile LONG hits;   // VEH 命中次数（判断热点）
-    volatile LONG flags;  // bit0 = 见过 TF 单步（禁止升级）；bit1 = 请求升级
+    volatile LONG flags;  // bit0 = 见过 TF 单步（禁止升级）；bit1 = 请求升级；
+                          // bit2 = 壳自身段（.vmp* 等）里的站点（不改叶 1 的 EBX[23:16]）
     BYTE* tramp;          // kind==2：跳板地址（在 g_trampPool 里）
     BYTE coverLen;        // kind==2：被 JMP 覆盖的原指令总长（>=5）
     BYTE orig[16];        // kind==2：被覆盖的原始字节（orig[0..1] 恒为 0F A2）
 };
+
+// flags bit2：站点落在壳自己的可执行段（非标准节名，如 .vmp00/.vmp01）里。
+// 这类站点做叶 1 伪装时**不能**改 EBX[23:16]（逻辑核数补齐）：
+//   VMP 3.5 每个虚拟化函数入口都做 CPU 一致性校验（core/intel.cc L15880 起）：
+//     loader 启动时逐 CPU 调 __cpuid(1)，用 (eax + (ebx & 0xffffff) + OSBuild<<7)
+//       ^ loader_data 算“CPU 指纹”存进 loader_data.cpu_hash[]；
+//     运行时每个虚拟化函数入口再算一遍比对，不一致就 mov eax,0DEADC0DEh;
+//       push 0; ret（崩在 rip=0）。
+//   loader 自己的 __cpuid(1) 在壳的原生代码里（不是我们补点的目标），返回真机值
+//   （VMware: EBX[23:16]=0）；而壳内 VM handler 若被我们补点后返回 EBX[23:16]=核数(2)，
+//   两边指纹对不上 ⇒ 直接 DEADC0DE 崩。核数补齐只对目标程序自己的 CPUID 有意义
+//   （VMAware THREAD_MISMATCH 用），壳段里的站点保持真值即可两边一致。
+constexpr LONG kSiteFlagShell = 4;
+
+bool IsInShellExecSection(const BYTE* addr);
+bool FindShellExecSection(const BYTE* addr, bool* fileBacked, DWORD* rawSize);
+bool SectionMatchesDefer(const char* name8, DWORD rawSize, DWORD rawPtr, bool allowAuto);
 
 constexpr size_t kMaxSites = 65536;
 
@@ -185,7 +203,11 @@ void SweepCode(BYTE* code, SIZE_T len, bool strict, BYTE* regionBase, BYTE* regi
             BYTE* site = code + off + ins.cpuidOff;
             if (site >= regionBase && site + 2 <= regionEnd && !IsOurModule(site) &&
                 !IsCompatWrapSite(site)) {
-                out.push_back({ site, 0, 0, 0 });
+                Site s = { site, 0, 0, 0 };
+                if (IsInShellExecSection(site)) {
+                    s.flags = kSiteFlagShell;
+                }
+                out.push_back(s);
             }
         }
         off += static_cast<SIZE_T>(ins.len);
@@ -296,6 +318,66 @@ bool TrySweepModuleCode(BYTE* base, SIZE_T size, std::vector<Site>& out)
 }
 
 // 扫一段内存，把 CPUID 站点收集进 out（不在这里打补丁，也不改 g_sites）
+// VMP 虚拟机的 CPUID handler 模板：cpuid 后面紧跟 sub r64,0Ch（回退栈）以及
+// 往 [r+0Ch]/[r+08h]/[r+04h] 写 eax/ebx/ecx 的指令。VMP 3.5 每个 VM 实例都有一份
+// 变异过的 CPUID handler（单文件里几十份），检测代码（ExportedIsVirtualMachinePresent /
+// loader 的 VM 检查）是虚拟化的，真正执行的 cpuid 在这些 handler 里；普通线性反汇编
+// 会漏掉其中大部分，需要按这个模板直接抓。
+bool IsVmpCpuidHandlerLike(const BYTE* site)
+{
+    __try {
+        if (site[0] != 0x0F || site[1] != 0xA2) {
+            return false;
+        }
+        const BYTE* p = site + 2;
+        bool hasSub = false;
+        bool hasStore = false;
+        for (int k = 0; k < 56; ++k) {
+            if (p[k] == 0x81 && (p[k + 1] & 0xF8) == 0xE8 &&
+                p[k + 2] == 0x0C && p[k + 3] == 0 && p[k + 4] == 0 && p[k + 5] == 0) {
+                hasSub = true;
+            }
+            if (p[k] == 0x89 && (p[k + 1] & 0xC0) == 0x40 && (p[k + 1] & 7) != 4 &&
+                (p[k + 2] == 0x0C || p[k + 2] == 0x08 || p[k + 2] == 0x04)) {
+                hasStore = true;
+            }
+        }
+        return hasSub && hasStore;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool IsAddrInVmpSection(const BYTE* addr)
+{
+    HMODULE hm = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(addr), &hm) || !hm) {
+        return false;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hm);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const BYTE*>(hm) + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return false;
+    }
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    const BYTE* p = reinterpret_cast<const BYTE*>(hm);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        if (memcmp(sec[i].Name, ".vmp", 4) != 0) {
+            continue;
+        }
+        const BYTE* sb = p + sec[i].VirtualAddress;
+        const BYTE* se = sb + sec[i].Misc.VirtualSize;
+        if (addr >= sb && addr < se) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void CollectSitesInRegion(BYTE* base, SIZE_T size, DWORD prot, std::vector<Site>& out)
 {
     if (size < 2) {
@@ -309,15 +391,59 @@ void CollectSitesInRegion(BYTE* base, SIZE_T size, DWORD prot, std::vector<Site>
         }
     }
 
-    if (!TrySweepModuleCode(base, size, out)) {
-        SweepCode(base, size, false, base, base + size, out);
+    // ★ 壳自己的可执行段（非标准节名，如 VMP 的 .vmp00 / .vmp01）单独一套规则：
+    //   VMP 的 .vmp* 段只按 CPUID handler 模板精确扫 —— 不做线性反汇编，也不扫
+    //   VMCALL 桩。原因：
+    //   · .vmp01（文件里自带原始数据：loader 原生代码 + 压缩包）里混着 LZMA 压缩
+    //     数据 / 加密字节码，线性反汇编会把数据解成错位指令、误补把压缩源改坏
+    //     （踩过：Initialization error 2 / UNPACKER_ERROR）。它同时装着 loader 自己
+    //     被虚拟化过的 VM handler —— loader 的虚拟机检测（“Sorry, this application
+    //     cannot run under a Virtual Machine.” 弹窗）就跑在它们上面，所以注入时
+    //     （loader 还没跑）就得补，不能等“段改成 RX”。
+    //   · .vmp00（raw=0，运行时由 loader 解压填充）解压期间一直是 RWX（VMP 到整个
+    //     初始化快结束才恢复段保护，见 loader.cc“reset WRITABLE flag”，那在 VM 检测
+    //     之后）。所以不能“等 RX”：边写边按模板扫，解压写到哪 handler 就能补到哪
+    //     （模板误中数据的概率 ~1e-10/字节，实测 0 误报，不会改坏解压数据）。
+    //     这期间绝不能线性反汇编：半成品数据会解出大量假 CPUID、把暂存数据改坏。
+    //     虚拟化过的 VMProtectIsVirtualMachinePresent 在 TF 单步检查里执行 CPUID 的
+    //     handler 也在 .vmp00，必须在目标调用它之前补上。
+    const bool shellSec = FindShellExecSection(base, nullptr, nullptr);
+    const bool vmpShell = shellSec && IsAddrInVmpSection(base);
+    // 只有「大块」的 .vmp 段才是 VMP pack 的解压目标（.vmp00/.vmp01 都是 MB 级）。
+    // 小块的 .vmp 段（几 KB，比如自检探针塞进 .vmp0 的测试代码）走普通壳段规则，
+    // 否则 defer 关掉/改 RWX 后按模板扫不到（它不是 VM handler 形态）就漏补了。
+    const bool bigVmpShell = vmpShell && size > (256u << 10);
+    if (!shellSec) {
+        if (!TrySweepModuleCode(base, size, out)) {
+            SweepCode(base, size, false, base, base + size, out);
+        }
+    } else if (bigVmpShell) {
+        // 壳段可写+可执行时 loader 正在解压/填充：不要扫（半成品数据会被补坏；
+        // 解压完壳会用 NtProtectVirtualMemory 改回不可写，届时通知里同步扫）。
+        if (!IsWritableExecProtect(prot) && g_cfg.cpuidHide && size >= 2) {
+            for (SIZE_T i = 0; i + 2 <= size; ++i) {
+                if (base[i] == 0x0F && base[i + 1] == 0xA2) {
+                    BYTE* site = base + i;
+                    if (IsAddrInVmpSection(site) && IsVmpCpuidHandlerLike(site)) {
+                        Site s = { site, 0, 0, 0 };
+                        s.flags = kSiteFlagShell;
+                        out.push_back(s);
+                    }
+                }
+            }
+        }
+    } else {
+        // 其它壳段（小 .vmp 段、.themida 等，或 defer 关掉时）：保持原线性扫描
+        if (!TrySweepModuleCode(base, size, out)) {
+            SweepCode(base, size, false, base, base + size, out);
+        }
     }
 
     // VMCALL / VMMCALL 桩（0F 01 C1 C3 / 0F 01 D9 C3）：壳/检测工具常把它们放在
     // .text 的数据区（const_seg(".text")）或运行时分配的 RWX 页里，不一定落在
     // 函数边界上。直接按 4 字节桩模式找，命中后把前 3 字节改成 UD2+NOP，让
     // VMAware 的 kvm_interception 看到异常 ⇒ 判「没有 hypervisor 拦截超调用」。
-    if (g_cfg.cpuidHide && size >= 4) {
+    if (!bigVmpShell && g_cfg.cpuidHide && size >= 4) {
         for (SIZE_T i = 0; i + 4 <= size; ++i) {
             BYTE* p = base + i;
             if (p[0] == 0x0F && p[1] == 0x01 && (p[2] == 0xC1 || p[2] == 0xD9) && p[3] == 0xC3 &&
@@ -537,9 +663,6 @@ int PatchSites(std::vector<Site>& cand)
     return patched;
 }
 
-// 前向声明：延迟补丁那节的节名匹配（定义在后面）
-bool SectionNameMatchesDefer(const char* name8, bool allowAuto);
-
 // 动态判定：addr 是否落在「节名匹配延迟前缀」的节里。
 // 安装时那份 g_defer 只覆盖当时已加载的模块；后加载的 VMP DLL 靠这个兜住 ——
 // 否则它的 .vmp 段一映射进来（RX）就被我们补了，loader CRC 当场对不上。
@@ -595,7 +718,8 @@ bool IsInDeferSectionLiveInner(const BYTE* addr)
                     if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) {
                         continue;
                     }
-                    if (!SectionNameMatchesDefer(reinterpret_cast<const char*>(sec[i].Name), true)) {
+                    if (!SectionMatchesDefer(reinterpret_cast<const char*>(sec[i].Name),
+                            sec[i].SizeOfRawData, sec[i].PointerToRawData, true)) {
                         continue;
                     }
                     BYTE* b = modBase + sec[i].VirtualAddress;
@@ -650,16 +774,16 @@ int ScanAndPatchRange(BYTE* base, SIZE_T size)
         return 0;
     }
 
-    // 延迟段（默认 .vmp*）只有「区域当前可写+可执行」时才补：那是壳自己把段重新
-    // NtProtectVirtualMemory 成 RWX 的状态（loader CRC 已经过了）。刚映射进来的
-    // .vmp 段是 RX，不算 —— 得等壳自己改保护。
+    // 延迟段里的站点：普通命中的只在「区域当前可写+可执行」时才补（壳刚把它
+    // NtProtect 成 RWX 解压完）；按 VMP CPUID handler 模板精确命中的不受限。
+    // VMP 自己的壳段（.vmp*）另有规则，见 CollectSitesInRegion 开头。
     MEMORY_BASIC_INFORMATION mbi = {};
     const bool writableExec = VirtualQuery(base, &mbi, sizeof(mbi)) && IsWritableExecProtect(mbi.Protect);
     if (!writableExec) {
         std::vector<Site> keep;
         keep.reserve(found.size());
         for (const auto& s : found) {
-            if (IsInDeferSectionLive(s.addr)) {
+            if (IsInDeferSectionLive(s.addr) && !IsVmpCpuidHandlerLike(s.addr)) {
                 continue;
             }
             keep.push_back(s);
@@ -792,8 +916,10 @@ constexpr int kDeferCap = 64;
 struct DeferRange {
     BYTE* base;
     SIZE_T size;
-    DWORD prot;   // 登记时看到的保护属性
+    DWORD prot;   // 当前看到的保护属性
     bool done;    // 已经补过（或区域没了）
+    bool sawWritable; // 见过 RWX/WC 状态（壳正在往里填内容）
+    int grace;    // 从没进过可写态时，轮询多少次后收工（兜底：不走 NtProtect 的壳）
 };
 DeferRange g_defer[kDeferCap];
 int g_deferCount = 0;
@@ -803,7 +929,7 @@ int g_deferCount = 0;
 // 逐个保护器写死节名也能覆盖：.vmp0/.vmp1（VMProtect）、.themida/.winlice
 // （Themida/WinLicense）、.enigma*、.obsidium、.adata/.aspack（ASProtect）、
 // .nsp*、.pec*、.sforce3、.perplex ……
-bool IsStandardSectionName(const std::string& low)
+bool IsStandardSectionNameLow(const char* low)
 {
     static const char* const kStd[] = {
         ".text", ".rdata", ".data", ".pdata", ".xdata", ".bss", ".idata", ".edata",
@@ -814,11 +940,16 @@ bool IsStandardSectionName(const std::string& low)
     };
     for (const char* s : kStd) {
         const size_t n = strlen(s);
-        if (low.compare(0, n, s) == 0) {
+        if (strncmp(low, s, n) == 0) {
             return true; // 前缀匹配：.CRT$XCA / .text$mn 这类带 $ 的也算标准
         }
     }
     return false;
+}
+
+bool IsStandardSectionName(const std::string& low)
+{
+    return IsStandardSectionNameLow(low.c_str());
 }
 
 // 模块是否位于 Windows 目录（System32 / SysWOW64 / WinSxS / SystemApps …）下。
@@ -856,8 +987,77 @@ bool ModuleIsUnderWindowsDir(const BYTE* modBase)
     return path[winDirLen] == L'\0' || path[winDirLen] == L'\\' || path[winDirLen] == L'/';
 }
 
-bool SectionNameMatchesDefer(const char* name8, bool allowAuto)
+// 找 addr 所在节：返回模块基址 / 节头（可选），以及是否落在「壳的可执行段」里。
+// 壳段 = 非 Windows 目录里的模块（主模块也算）× 可执行节 × 非标准节名（.vmp* 等）。
+// 不分配内存，随便谁调（worker / 扫描线程）。
+bool FindShellExecSection(const BYTE* addr, bool* fileBacked, DWORD* rawSize)
 {
+    __try {
+        HMODULE h = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(addr), &h) || !h) {
+            return false;
+        }
+        const BYTE* modBase = reinterpret_cast<const BYTE*>(h);
+        if (ModuleIsUnderWindowsDir(modBase)) {
+            return false;
+        }
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(modBase);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+            return false;
+        }
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(modBase + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) {
+            return false;
+        }
+        const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+            if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) {
+                continue;
+            }
+            char nm[9] = {};
+            memcpy(nm, sec[i].Name, 8);
+            for (char* q = nm; *q; ++q) {
+                if (*q >= 'A' && *q <= 'Z') {
+                    *q = static_cast<char>(*q - 'A' + 'a');
+                }
+            }
+            if (IsStandardSectionNameLow(nm)) {
+                continue;
+            }
+            const SIZE_T sz = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+            const BYTE* sb = modBase + sec[i].VirtualAddress;
+            if (addr >= sb && addr < sb + sz) {
+                if (fileBacked) {
+                    *fileBacked = (sec[i].SizeOfRawData != 0 && sec[i].PointerToRawData != 0);
+                }
+                if (rawSize) {
+                    *rawSize = sec[i].SizeOfRawData;
+                }
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool IsInShellExecSection(const BYTE* addr)
+{
+    return FindShellExecSection(addr, nullptr, nullptr);
+}
+
+// 节是否算「延迟补丁」目标：
+//   · 显式前缀（cpuid_defer_sections 里写了 .vmp / .themida 等）：按名字匹配，全延迟；
+//   · auto / *：非标准节名的可执行节（含文件里自带数据的段）。
+//     注入时不补这些段 ⇒ 保住壳的 loader CRC。大块 VMP 段（.vmp00/.vmp01）在
+//     扫描侧另有模板精确补点（见 CollectSitesInRegion 开头：模板命中的 handler
+//     即使延迟也照补，保护段保护恢复时同步补），不受这里的延迟限制。
+bool SectionMatchesDefer(const char* name8, DWORD rawSize, DWORD rawPtr, bool allowAuto)
+{
+    (void)rawSize;
+    (void)rawPtr;
     if (g_cfg.cpuidDeferSections.empty()) {
         return false;
     }
@@ -907,7 +1107,8 @@ void AddDeferSectionsOfModule(BYTE* modBase)
         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) {
             continue;
         }
-        if (!SectionNameMatchesDefer(reinterpret_cast<const char*>(sec[i].Name), allowAuto)) {
+        if (!SectionMatchesDefer(reinterpret_cast<const char*>(sec[i].Name),
+                sec[i].SizeOfRawData, sec[i].PointerToRawData, allowAuto)) {
             continue;
         }
         BYTE* b = modBase + sec[i].VirtualAddress;
@@ -989,7 +1190,7 @@ DWORD WINAPI CpuidWorker(LPVOID)
         ReleaseSRWLockExclusive(&g_qLock);
 
         for (const auto& r : batch) {
-            if (IsWritableExecProtect(r.prot)) {
+            if (IsWritableExecProtect(r.prot) && !IsInShellExecSection(r.base)) {
                 HotAdd(r.base, r.size); // 可写可执行：代码可能稍后才写进去
             }
             ScanAndPatchRange(r.base, r.size);
@@ -1036,10 +1237,33 @@ DWORD WINAPI CpuidWorker(LPVOID)
                 continue; // 还没改回来
             }
             if (mbi.Protect != d.prot) {
+                LogLine(L"[cpuid] deferred section %p+%zu prot 0x%lX -> 0x%lX", d.base, d.size, d.prot, mbi.Protect);
+                d.prot = mbi.Protect;
+            }
+            if (IsWritableExecProtect(mbi.Protect)) {
+                // 壳段可写+可执行：loader 正在解压/填充。此时绝不能补点（半成品数据
+                // 会被改坏：VMP 曾因此 Initialization error 2 / 跑飞）。VMP 解压完、
+                // 跳过 VM 检测/CRC 之后会逐段恢复保护（loader.cc “reset WRITABLE
+                // flag”），届时 NtProtectVirtualMemory hook 里同步扫（见
+                // CpuidNotifyExecutableRegion），这里只记状态。
+                d.sawWritable = true;
+                continue;
+            }
+            // 非可写可执行：
+            //   · 见过可写态 ⇒ 说明已经填完并恢复了保护，扫最后一遍收工（兜底直调
+            //     syscall、没走 ntdll hook 的情况）；
+            //   · 从没进过可写态（.vmp01 这种注入时就是 RX 的：安装期已模板扫过）
+            //     给个宽限期再收工。
+            if (d.sawWritable) {
                 const int n = ScanAndPatchRange(d.base, d.size);
                 d.done = true;
-                LogLine(L"[cpuid] deferred section %p+%zu re-protected (0x%lX -> 0x%lX), patched %d site(s)",
-                    d.base, d.size, d.prot, mbi.Protect, n);
+                LogLine(L"[cpuid] deferred section %p+%zu re-protected (0x%lX), patched %d site(s)",
+                    d.base, d.size, mbi.Protect, n);
+            } else if (++d.grace >= 25) {
+                const int n = ScanAndPatchRange(d.base, d.size);
+                d.done = true;
+                LogLine(L"[cpuid] deferred section %p+%zu never writable, final scan patched %d site(s)",
+                    d.base, d.size, n);
             }
         }
 
@@ -1139,7 +1363,10 @@ bool DetectNativeHypervRoot()
     return (r[1] & 1) != 0;
 }
 
-void EmulateAndSpoof(DWORD leaf, DWORD subleaf, DWORD out[4])
+// allowCpuCountFix：叶 1 是否把 EBX[23:16] 改成 OS 看到的逻辑核数。
+// 只对目标程序自己的 CPUID 生效；壳自身段里的站点传 false（见 kSiteFlagShell 注释：
+// VMP 的 CPU 指纹校验只认 EAX/EBX 的真实值，改了就 DEADC0DE 崩）。
+void EmulateAndSpoof(DWORD leaf, DWORD subleaf, DWORD out[4], bool allowCpuCountFix = true)
 {
     int regs[4] = { 0, 0, 0, 0 };
     __cpuidex(regs, static_cast<int>(leaf), static_cast<int>(subleaf));
@@ -1261,14 +1488,18 @@ void EmulateAndSpoof(DWORD leaf, DWORD subleaf, DWORD out[4])
         if (leaf == 1) {
             // EBX[23:16] = 每个 package 的逻辑处理器数。VMware 常报 0，OS 却报 2 核
             // ⇒ VMAware THREAD_MISMATCH 判不一致。按 OS 看到的核数（或 cpus 覆盖值）补齐。
-            DWORD n = g_cfg.cpus ? g_cfg.cpus : GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-            if (n == 0) {
-                n = 1;
+            // 但壳自身段（.vmp*）里不能改：会破坏 VMP 的 CPU 指纹一致性校验
+            // （见 kSiteFlagShell 注释）。
+            if (allowCpuCountFix) {
+                DWORD n = g_cfg.cpus ? g_cfg.cpus : GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+                if (n == 0) {
+                    n = 1;
+                }
+                if (n > 255) {
+                    n = 255;
+                }
+                out[1] = (out[1] & ~0x00FF0000u) | ((n & 0xFFu) << 16);
             }
-            if (n > 255) {
-                n = 255;
-            }
-            out[1] = (out[1] & ~0x00FF0000u) | ((n & 0xFFu) << 16);
         } else if (leaf == 0x80000008) {
             // Fn8000_0008 EBX bit0 = CLZERO。VMware 会把这个位清掉，但 AMD Zen 实际
             // 能执行 CLZERO ⇒ VMAware CPU_HEURISTIC 判「hypervisor 隐藏 CLZERO 特性」。
@@ -1728,7 +1959,7 @@ DWORD WINAPI UpgradeWorker(LPVOID)
         AcquireSRWLockExclusive(&g_patchLock);
         for (size_t i = 0; i < g_sites.size(); ++i) {
             Site& s = g_sites[i];
-            if (s.kind != 0 || !(s.flags & 2) || (s.flags & 1)) {
+            if (s.kind != 0 || !(s.flags & 2) || (s.flags & 1) || (s.flags & kSiteFlagShell)) {
                 continue;
             }
             InterlockedAnd(&s.flags, ~2L); // 先清请求位：失败也不反复触发
@@ -1992,7 +2223,11 @@ LONG CALLBACK CpuidVeh(PEXCEPTION_POINTERS ep)
     if (site->kind == 0 && g_cfg.cpuidFastPath) {
         // 热点计数：命中到 kUpgradeHits 就让升级线程把它改成 5 字节 JMP 跳板。
         // 见过 TF 单步的站点永不升级（壳靠 #DB 落点字节判 VM，见下面 ctx->EFlags 分支）
-        if (ctx->EFlags & 0x100) {
+        // 壳段里的站点也不升级：它们的叶 1 结果和普通站点不同（不改 EBX 核数位），
+        // 而跳板热缓存按 (leaf,subleaf) 全局共享，混用会互相污染。
+        if (site->flags & kSiteFlagShell) {
+            // 不计数、不请求升级
+        } else if (ctx->EFlags & 0x100) {
             InterlockedOr(&site->flags, 1L);
         } else if (InterlockedIncrement(&site->hits) == kUpgradeHits) {
             InterlockedOr(&site->flags, 2L);
@@ -2003,7 +2238,8 @@ LONG CALLBACK CpuidVeh(PEXCEPTION_POINTERS ep)
     }
 
     DWORD r[4] = {};
-    EmulateAndSpoof(static_cast<DWORD>(ctx->Rax), static_cast<DWORD>(ctx->Rcx), r);
+    const bool shellSite = (site->flags & kSiteFlagShell) != 0;
+    EmulateAndSpoof(static_cast<DWORD>(ctx->Rax), static_cast<DWORD>(ctx->Rcx), r, !shellSite);
     ctx->Rax = r[0];
     ctx->Rbx = r[1];
     ctx->Rcx = r[2];
@@ -2112,6 +2348,19 @@ void CpuidNotifyExecutableRegion(void* base, SIZE_T size, DWORD newProtect, bool
             return;
         }
     }
+
+    // ★ 壳自己的段（.vmp* 等）被壳从可写改回「不可写的可执行」（VMP loader 收尾的
+    //   “reset WRITABLE flag”，解压完/VM 检测/CRC 之后、跳 OEP 之前）：必须在这里
+    //   同步扫完再返回 —— 壳返回后马上就跳 OEP/main 了，排队给 worker 异步扫会输给
+    //   目标线程的第一次 CPUID 调用（踩过：虚拟化的 VMProtectIsVirtualMachinePresent
+    //   在 main 第一行就调，异步来不及）。调用方是壳的线程，此时 HookGuard 已生效，
+    //   扫描内部的 VirtualProtect 不会递归进 hook。
+    if (IsExecProtect(newProtect) && !IsWritableExecProtect(newProtect) &&
+        IsInShellExecSection(static_cast<const BYTE*>(base))) {
+        ScanAndPatchRange(static_cast<BYTE*>(base), size);
+        return;
+    }
+
     EnqueueRegion(static_cast<BYTE*>(base), size, newProtect, wake);
 }
 
@@ -2198,14 +2447,17 @@ int InstallCpuidHooks()
     std::vector<Site> found;
     ScanAllExecutableMemory(found);
 
-    // 延迟补丁：壳自己的段（默认 .vmp*）里的点先留着，等它重新改保护时再补
+    // 延迟补丁：壳自己的段（默认 .vmp*）里的点先留着，等它重新改保护时再补。
+    // 例外：按 VMP CPUID handler 模板精确命中的（.vmp01 里 loader 虚拟化代码的
+    // handler）必须安装时立刻补 —— loader 自己的虚拟机检测（“Sorry...” 弹窗）
+    // 在它改保护/解压之前就跑；模板够精确，不会误伤 .vmp01 里的压缩数据。
     CollectDeferRanges();
     size_t deferredSites = 0;
     if (g_deferCount > 0) {
         std::vector<Site> keep;
         keep.reserve(found.size());
         for (const auto& s : found) {
-            if (IsDeferredSite(s.addr)) {
+            if (IsDeferredSite(s.addr) && !IsVmpCpuidHandlerLike(s.addr)) {
                 ++deferredSites;
                 continue;
             }
